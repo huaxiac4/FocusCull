@@ -1,9 +1,9 @@
+import CoreGraphics
 import Foundation
-import ImageIO
 
-/// Which engine computed the focus score.
-/// Normalized rectangle in image coordinates, origin at the top-left.
-public struct FocusRect: Hashable, Sendable {
+// MARK: - 归一化合焦框（左上角原点，0...1）
+
+public struct FocusRect: Hashable, Sendable, Codable {
     public let x: Double
     public let y: Double
     public let width: Double
@@ -15,24 +15,57 @@ public struct FocusRect: Hashable, Sendable {
         self.width = width
         self.height = height
     }
-}
 
-public enum FocusBackend: String, Sendable, Hashable {
-    case metal
-    case cpu
-    case failed
+    public var minX: Double { x }
+    public var minY: Double { y }
+    public var maxX: Double { x + width }
+    public var maxY: Double { y + height }
+    public var midX: Double { x + width * 0.5 }
+    public var midY: Double { y + height * 0.5 }
+    public var area: Double { max(0, width) * max(0, height) }
 
-    public var displayName: String {
-        switch self {
-        case .metal: return "Metal GPU"
-        case .cpu: return "CPU"
-        case .failed: return "未分析"
-        }
+    /// 限制在 [0, 1] 画幅内（对 NaN/Inf 安全回退为 0）
+    public func clamped() -> FocusRect {
+        let safeX = x.isFinite ? x : 0.0
+        let safeY = y.isFinite ? y : 0.0
+        let safeW = width.isFinite ? width : 0.0
+        let safeH = height.isFinite ? height : 0.0
+        let clampedX = min(max(0.0, safeX), 1.0)
+        let clampedY = min(max(0.0, safeY), 1.0)
+        let clampedMaxX = min(max(clampedX, safeX + safeW), 1.0)
+        let clampedMaxY = min(max(clampedY, safeY + safeH), 1.0)
+        return FocusRect(
+            x: clampedX,
+            y: clampedY,
+            width: max(0.0, clampedMaxX - clampedX),
+            height: max(0.0, clampedMaxY - clampedY)
+        )
+    }
+
+    /// 将 Vision 左下角坐标系矩形转换为左上角坐标系
+    public static func fromVisionBoundingBox(_ rect: CGRect) -> FocusRect {
+        FocusRect(
+            x: Double(rect.origin.x),
+            y: Double(1.0 - rect.origin.y - rect.size.height),
+            width: Double(rect.size.width),
+            height: Double(rect.size.height)
+        ).clamped()
+    }
+
+    /// 判断点是否落在矩形内
+    public func contains(x px: Double, y py: Double) -> Bool {
+        px >= minX && px <= maxX && py >= minY && py <= maxY
+    }
+
+    /// 判断是否与另一个矩形相交
+    public func intersects(_ other: FocusRect) -> Bool {
+        minX < other.maxX && maxX > other.minX && minY < other.maxY && maxY > other.minY
     }
 }
 
-/// One photo after the focus-analysis pass.
-public struct FocusBlockSample: Hashable, Sendable {
+// MARK: - 局部清晰度块采样
+
+public struct FocusBlockSample: Hashable, Sendable, Codable {
     public let rect: FocusRect
     public let energy: Double
     public let directional: Double
@@ -44,34 +77,141 @@ public struct FocusBlockSample: Hashable, Sendable {
     }
 }
 
+// MARK: - 计算后端
+
+public enum FocusBackend: String, Sendable, Codable {
+    case metal
+    case cpu
+    case failed
+
+    public var displayName: String {
+        switch self {
+        case .metal: return "Metal GPU"
+        case .cpu: return "CPU"
+        case .failed: return "失败"
+        }
+    }
+}
+
+// MARK: - AI 主体分类
+
+public enum PhotoSubject: String, CaseIterable, Hashable, Sendable, Codable, Identifiable {
+    case airplane
+    case bird
+    case animal
+    case person
+    case car
+    case bicycle
+    case motorcycle
+    case other
+    case unknown
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .airplane: return "飞机"
+        case .bird: return "鸟类"
+        case .animal: return "动物"
+        case .person: return "人物"
+        case .car: return "汽车"
+        case .bicycle: return "自行车"
+        case .motorcycle: return "摩托车"
+        case .other: return "其他"
+        case .unknown: return "未识别"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .airplane: return "airplane"
+        case .bird: return "bird"
+        case .animal: return "pawprint"
+        case .person: return "person"
+        case .car: return "car"
+        case .bicycle: return "bicycle"
+        case .motorcycle: return "motorcycle"
+        case .other: return "square.grid.2x2"
+        case .unknown: return "questionmark.circle"
+        }
+    }
+
+    /// 主界面 AI 主体筛选条展示的类别（不含 unknown，unknown 归入“其他”或单独展示）
+    public static let filterableCases: [PhotoSubject] = [
+        .airplane, .bird, .animal, .person, .car, .bicycle, .motorcycle, .other
+    ]
+}
+
+// MARK: - 主体预测结果
+
+public struct SubjectPrediction: Hashable, Sendable, Codable {
+    public let subject: PhotoSubject
+    public let confidence: Double
+    public let identifier: String
+
+    public init(subject: PhotoSubject, confidence: Double, identifier: String) {
+        self.subject = subject
+        self.confidence = confidence
+        self.identifier = identifier
+    }
+}
+
+// MARK: - 照片格式类别
+
+public enum PhotoFormatKind: String, CaseIterable, Hashable, Sendable, Codable {
+    case hifHeic
+    case jpeg
+    case raw
+    case otherStandard
+
+    public var displayName: String {
+        switch self {
+        case .hifHeic: return "HIF·HEIC"
+        case .jpeg: return "JPEG"
+        case .raw: return "RAW"
+        case .otherStandard: return "其他图片"
+        }
+    }
+}
+
+// MARK: - 单张照片分析结果
+
 public struct PhotoAnalysis: Identifiable, Hashable, Sendable {
+    public var id: URL { url }
+
     public let url: URL
     public let fileName: String
     public let fileSize: Int64
     public let captureDate: Date?
     public let pixelWidth: Int
     public let pixelHeight: Int
-    /// Raw focus score. Higher is sharper.
     public var rawScore: Double
-    /// Isotropic high-frequency energy before directional balancing.
     public var isotropicScore: Double
-    /// Direction-balanced high-frequency energy.
     public var directionalScore: Double
-    /// Metal GPU, CPU fallback, or failed.
     public let backend: FocusBackend
-    /// Normalized region containing the sharpest blocks, when available.
     public var focusRect: FocusRect?
-    /// Local Vision subject classification, filled by the app after analysis.
     public var subject: SubjectPrediction?
-    /// Image size actually used by the analyzer.
     public let analyzedWidth: Int
     public let analyzedHeight: Int
-    /// Normalized local focus blocks. Kept for subject-region rescoring.
     public var focusBlocks: [FocusBlockSample]
-    /// A short, user-presentable reason when analysis failed.
     public let errorMessage: String?
 
-    public var id: URL { url }
+    /// 辅助缓存：全局原始分与主体候选框，支持调整主体权重/方向权重时无需重新解码
+    public var globalRawScore: Double
+    public var subjectRect: FocusRect?
+
+    /// 轻量分类器输出的合焦概率（0.0...1.0）；未运行分类器或分析失败时为 nil
+    public var focusProbability: Double?
+
+    /// 连拍组内最佳帧推荐排序分（越大越清晰合焦；分析失败时为 -1）
+    public var rankingScore: Double
+
+    /// 主体框局部清晰度与背景清晰度缓存（无主体框时为 nil）
+    public var subjectSharpness: Double?
+    public var backgroundSharpness: Double?
+
+    /// 多尺度锐度、全角度各向同性与显著性前景掩膜辅助统计（供轻量分类器与缓存重算复用）
+    public var auxiliaryMetrics: FocusAuxiliaryMetrics?
 
     public init(
         url: URL,
@@ -81,15 +221,22 @@ public struct PhotoAnalysis: Identifiable, Hashable, Sendable {
         pixelWidth: Int,
         pixelHeight: Int,
         rawScore: Double,
-        isotropicScore: Double = 0,
-        directionalScore: Double = 0,
-        backend: FocusBackend = .cpu,
-        focusRect: FocusRect? = nil,
-        subject: SubjectPrediction? = nil,
-        analyzedWidth: Int = 0,
-        analyzedHeight: Int = 0,
-        focusBlocks: [FocusBlockSample] = [],
-        errorMessage: String? = nil
+        isotropicScore: Double,
+        directionalScore: Double,
+        backend: FocusBackend,
+        focusRect: FocusRect?,
+        subject: SubjectPrediction?,
+        analyzedWidth: Int,
+        analyzedHeight: Int,
+        focusBlocks: [FocusBlockSample],
+        errorMessage: String?,
+        globalRawScore: Double? = nil,
+        subjectRect: FocusRect? = nil,
+        focusProbability: Double? = nil,
+        rankingScore: Double? = nil,
+        subjectSharpness: Double? = nil,
+        backgroundSharpness: Double? = nil,
+        auxiliaryMetrics: FocusAuxiliaryMetrics? = nil
     ) {
         self.url = url
         self.fileName = fileName
@@ -107,181 +254,78 @@ public struct PhotoAnalysis: Identifiable, Hashable, Sendable {
         self.analyzedHeight = analyzedHeight
         self.focusBlocks = focusBlocks
         self.errorMessage = errorMessage
+        self.globalRawScore = globalRawScore ?? rawScore
+        self.subjectRect = subjectRect
+        self.focusProbability = focusProbability
+        let failed = (backend == .failed || errorMessage != nil)
+        self.rankingScore = rankingScore ?? (failed ? -1.0 : rawScore)
+        self.subjectSharpness = subjectSharpness
+        self.backgroundSharpness = backgroundSharpness
+        self.auxiliaryMetrics = auxiliaryMetrics
     }
 
-    public var hasError: Bool { errorMessage != nil }
-    public var isRAW: Bool { PhotoFileType.isRAW(url) }
-}
-
-public enum PhotoFileType {
-    public static let rawExtensions: Set<String> = [
-        "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2",
-        "raf", "orf", "rw2", "pef", "srw", "raw", "3fr", "erf",
-        "mef", "mos", "mrw", "x3f", "iiq", "rwl"
-    ]
-
-    public static let standardExtensions: Set<String> = [
-        "jpg", "jpeg", "jpe", "heic", "heif", "hif", "png", "tif", "tiff",
-        "webp", "bmp", "gif"
-    ]
-
-    public static var supportedExtensions: Set<String> {
-        rawExtensions.union(standardExtensions)
+    public var isFailed: Bool {
+        backend == .failed || errorMessage != nil
     }
 
-    public static func isRAW(_ url: URL) -> Bool {
-        rawExtensions.contains(url.pathExtension.lowercased())
-    }
-
-    public static func isSupported(_ url: URL) -> Bool {
-        let ext = url.pathExtension.lowercased()
-        if supportedExtensions.contains(ext) {
-            return true
-        }
-
-        // Camera makers occasionally introduce a new extension before it is
-        // added to our list (Canon .HIF is a recent example). For unknown
-        // extensions, let ImageIO sniff the file rather than silently skip it.
-        guard !ext.isEmpty,
-              let source = CGImageSourceCreateWithURL(url as CFURL, [
-                  kCGImageSourceShouldCache: false
-              ] as CFDictionary) else {
-            return false
-        }
-        return CGImageSourceGetCount(source) > 0
+    public var formatKind: PhotoFormatKind {
+        PhotoScanner.formatKind(for: url)
     }
 }
 
-/// Batch-level normalization and automatic blur threshold estimation.
-public struct SharpnessBatch: Sendable {
-    /// Scores in the same order as the input array, normalized to 0...100.
-    public let scores: [Double]
-    /// The suggested threshold on the normalized scale.
-    public let autoThreshold: Double
-    /// 90th-percentile raw score used as the 100-point reference.
-    public let referenceRawScore: Double
-    /// Highest raw score in the batch.
-    public let maximumRawScore: Double
-    /// True when every image in the batch is soft, so relative scoring is unreliable.
-    public let allSoftWarning: Bool
+// MARK: - 分析器选项
+
+public struct FocusAnalyzerOptions: Hashable, Sendable, Codable {
+    public var analysisMaxPixel: Int
+    public var blockSize: Int
+    public var blockStride: Int
+    public var topFraction: Double
+    public var directionalWeight: Double
+    public var edgeTrim: Double
+    public var useMetal: Bool
+    public var enableSubjectDetection: Bool
+    public var subjectFocusWeight: Double
+    public var useClassifier: Bool
+    public var legacyBaselineMode: Bool
+
+    /// v1.6 原始未调参基线配置（供 focuscull-bench 精确复现基线成绩）
+    public static let v16Baseline = FocusAnalyzerOptions(
+        analysisMaxPixel: 1100,
+        blockSize: 32,
+        blockStride: 24,
+        topFraction: 0.02,
+        directionalWeight: 0.45,
+        edgeTrim: 0,
+        useMetal: true,
+        enableSubjectDetection: true,
+        subjectFocusWeight: 0.65,
+        useClassifier: false,
+        legacyBaselineMode: true
+    )
 
     public init(
-        scores: [Double],
-        autoThreshold: Double,
-        referenceRawScore: Double,
-        maximumRawScore: Double,
-        allSoftWarning: Bool
+        analysisMaxPixel: Int = 1100,
+        blockSize: Int = 32,
+        blockStride: Int = 24,
+        topFraction: Double = 0.02,
+        directionalWeight: Double = 0.80,
+        edgeTrim: Double = 0.05,
+        useMetal: Bool = true,
+        enableSubjectDetection: Bool = true,
+        subjectFocusWeight: Double = 0.80,
+        useClassifier: Bool = true,
+        legacyBaselineMode: Bool = false
     ) {
-        self.scores = scores
-        self.autoThreshold = autoThreshold
-        self.referenceRawScore = referenceRawScore
-        self.maximumRawScore = maximumRawScore
-        self.allSoftWarning = allSoftWarning
-    }
-}
-
-public enum SharpnessScoring {
-    /// Raw peak-variance values below this are considered soft even for the best
-    /// frame in a batch. Calibrated against downsampled, pre-blurred images.
-    public static let absoluteSoftFloor: Double = 120
-
-    public static func makeBatch(rawScores: [Double]) -> SharpnessBatch {
-        let clean = rawScores.map { $0.isFinite ? max(0, $0) : 0 }
-        guard !clean.isEmpty else {
-            return SharpnessBatch(
-                scores: [],
-                autoThreshold: 35,
-                referenceRawScore: 0,
-                maximumRawScore: 0,
-                allSoftWarning: true
-            )
-        }
-
-        let reference = max(percentile(clean, 0.90), 0.000_001)
-        let maximum = clean.max() ?? 0
-        let normalized = clean.map { raw -> Double in
-            min(100, max(0, 100 * raw / reference))
-        }
-
-        let auto = suggestedThreshold(for: normalized)
-        let warning = maximum < absoluteSoftFloor
-
-        return SharpnessBatch(
-            scores: normalized,
-            autoThreshold: auto,
-            referenceRawScore: reference,
-            maximumRawScore: maximum,
-            allSoftWarning: warning
-        )
-    }
-
-    /// Finds a convincing gap in a mostly bimodal score distribution. Falls back
-    /// to a conservative fixed threshold when there is no clear separation.
-    public static func suggestedThreshold(for scores: [Double]) -> Double {
-        let sorted = scores.sorted()
-        guard sorted.count >= 3 else {
-            return sorted.first.map { $0 < 20 ? 25.0 : 50.0 } ?? 50
-        }
-
-        var bestGap = 0.0
-        var bestIndex = -1
-        for index in 1..<sorted.count {
-            // Ignore a completely clipped top end as a split candidate.
-            let gap = sorted[index] - sorted[index - 1]
-            if gap > bestGap {
-                bestGap = gap
-                bestIndex = index
-            }
-        }
-
-        let lowerCount = bestIndex
-        let upperCount = sorted.count - bestIndex
-        let lowerMean = bestIndex > 0
-            ? sorted[0..<bestIndex].reduce(0, +) / Double(bestIndex)
-            : 0
-        let upperMean = sorted[bestIndex..<sorted.count].reduce(0, +) / Double(upperCount)
-
-        // A real culling split needs a visible gap and enough images on both
-        // sides. Otherwise keep the stable default so that sharp sets stay green.
-        if bestGap >= 24,
-           lowerCount >= 1,
-           upperCount >= 1,
-           lowerMean <= 72,
-           upperMean >= 52,
-           upperMean - lowerMean >= 28 {
-            let midpoint = (sorted[bestIndex - 1] + sorted[bestIndex]) / 2
-            return min(60, max(12, midpoint.rounded()))
-        }
-        return 50
-    }
-
-    /// Keeps the auto threshold from flagging more than `maxBlurFraction` of
-    /// the batch. This is useful for large, varied sets where a fixed 50-point
-    /// cutoff would incorrectly mark a majority of distant/small subjects.
-    public static func cappedAutoThreshold(
-        base: Double,
-        scores: [Double],
-        maxBlurFraction: Double
-    ) -> Double {
-        guard !scores.isEmpty else { return base }
-        let fraction = min(0.8, max(0.05, maxBlurFraction))
-        let cap = percentile(scores, fraction)
-        return min(base, cap)
-    }
-
-    public static func percentile(_ values: [Double], _ fraction: Double) -> Double {
-        guard !values.isEmpty else { return 0 }
-        let sorted = values.sorted()
-        if sorted.count == 1 { return sorted[0] }
-        let clamped = min(1, max(0, fraction))
-        let position = clamped * Double(sorted.count - 1)
-        let lower = Int(position.rounded(.down))
-        let upper = min(sorted.count - 1, lower + 1)
-        let weight = position - Double(lower)
-        return sorted[lower] * (1 - weight) + sorted[upper] * weight
-    }
-
-    public static func formattedScore(_ score: Double) -> String {
-        String(format: "%.0f", score.rounded())
+        self.analysisMaxPixel = max(320, analysisMaxPixel)
+        self.blockSize = max(8, blockSize)
+        self.blockStride = max(4, blockStride)
+        self.topFraction = min(max(0.005, topFraction), 0.25)
+        self.directionalWeight = min(max(0.0, directionalWeight), 1.0)
+        self.edgeTrim = min(max(0.0, edgeTrim), 0.25)
+        self.useMetal = useMetal
+        self.enableSubjectDetection = enableSubjectDetection
+        self.subjectFocusWeight = min(max(0.0, subjectFocusWeight), 1.0)
+        self.useClassifier = useClassifier
+        self.legacyBaselineMode = legacyBaselineMode
     }
 }

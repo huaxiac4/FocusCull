@@ -1,73 +1,108 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+# FocusCull macOS 应用打包脚本
+# 输出：dist/release/FocusCull.app（Universal: arm64 + x86_64）与 dist/release/focuscull-tool
 
-# The Command Line Tools' macOS 27 SDK ships SwiftUI's property-wrapper macros
-# as external plugins that are not present in a CLT-only installation. The
-# macOS 26.5 SDK still provides the classic property wrappers, so use it when
-# Xcode is not available. The resulting app targets macOS 14+.
-if [ -z "${SDKROOT:-}" ]; then
-  if [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
-    SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-  else
-    SDKROOT="$(xcrun --show-sdk-path)"
-  fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${PROJECT_ROOT}"
+
+# 1. 优先使用完整 Xcode 工具链，否则回退到当前 swift
+if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+    echo "==> 使用 Xcode 工具链：${DEVELOPER_DIR}"
+else
+    echo "==> 未检测到 /Applications/Xcode.app，回退使用系统当前 swift：$(command -v swift)"
 fi
-export SDKROOT
 
-export CLANG_MODULE_CACHE_PATH="$ROOT/.cache/clang"
-export SWIFT_MODULECACHE_PATH="$ROOT/.cache/swiftmodules"
+swift --version
 
-swift build -c release --product FocusCull --disable-sandbox \
-  --arch arm64 --arch x86_64 \
-  --scratch-path .build-app \
-  --cache-path .cache/swiftpm \
-  --config-path .cache/swiftpm-config \
-  --security-path .cache/swiftpm-security
+# 2. 若图标不存在，先生成 AppIcon.icns
+ICON_PATH="${PROJECT_ROOT}/Resources/AppIcon.icns"
+if [[ ! -f "${ICON_PATH}" ]]; then
+    echo "==> 未检测到 Resources/AppIcon.icns，正在运行 scripts/generate_icon.swift..."
+    swift "${PROJECT_ROOT}/scripts/generate_icon.swift"
+fi
 
-BIN=".build-app/out/Products/Release/FocusCull"
+# 3. 编译 Universal (arm64 + x86_64) Release 二进制
+DIST_DIR="${PROJECT_ROOT}/dist/release"
+APP_BUNDLE="${DIST_DIR}/FocusCull.app"
+APP_MACOS_DIR="${APP_BUNDLE}/Contents/MacOS"
+APP_RESOURCES_DIR="${APP_BUNDLE}/Contents/Resources"
+TOOL_OUTPUT="${DIST_DIR}/focuscull-tool"
 
-# Assemble outside the (possibly cloud-synced) workspace. File providers add
-# FinderInfo xattrs that invalidate an otherwise valid code signature.
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/FocusCull-stage.XXXXXX")"
-VERIFY=""
-cleanup() {
-  rm -rf "$STAGE"
-  if [ -n "$VERIFY" ]; then rm -rf "$VERIFY"; fi
-}
-trap cleanup EXIT
-APP_STAGE="$STAGE/FocusCull.app"
+rm -rf "${APP_BUNDLE}" "${TOOL_OUTPUT}"
+mkdir -p "${APP_MACOS_DIR}" "${APP_RESOURCES_DIR}"
 
-mkdir -p "$APP_STAGE/Contents/MacOS" "$APP_STAGE/Contents/Resources"
-cp "$BIN" "$APP_STAGE/Contents/MacOS/FocusCull"
-cp "$ROOT/Info.plist" "$APP_STAGE/Contents/Info.plist"
-cp "$ROOT/Resources/AppIcon.icns" "$APP_STAGE/Contents/Resources/AppIcon.icns"
-chmod +x "$APP_STAGE/Contents/MacOS/FocusCull"
+HOST_ARCH="$(uname -m)"
+ARM64_OK=0
+X86_64_OK=0
 
-xattr -cr "$APP_STAGE" 2>/dev/null || true
-find "$APP_STAGE" -name '.DS_Store' -delete 2>/dev/null || true
+ARM64_SCRATCH="${PROJECT_ROOT}/.build/release-arm64"
+X86_64_SCRATCH="${PROJECT_ROOT}/.build/release-x86_64"
 
-/usr/bin/codesign --force --deep --sign - --timestamp=none "$APP_STAGE"
-/usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_STAGE"
+echo "==> 正在编译 arm64 Release..."
+if swift build --disable-sandbox --scratch-path "${ARM64_SCRATCH}" -c release --arch arm64 --product FocusCull \
+   && swift build --disable-sandbox --scratch-path "${ARM64_SCRATCH}" -c release --arch arm64 --product focuscull-tool; then
+    ARM64_OK=1
+else
+    echo "⚠️  arm64 架构编译失败（可能是当前 SDK 或工具链不支持交叉编译）。"
+fi
 
-mkdir -p dist
-rm -f "dist/FocusCull-1.5.0-macOS.zip"
-COPYFILE_DISABLE=1 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent \
-  "$APP_STAGE" "dist/FocusCull-1.5.0-macOS.zip"
+echo "==> 正在编译 x86_64 Release..."
+if swift build --disable-sandbox --scratch-path "${X86_64_SCRATCH}" -c release --arch x86_64 --product FocusCull \
+   && swift build --disable-sandbox --scratch-path "${X86_64_SCRATCH}" -c release --arch x86_64 --product focuscull-tool; then
+    X86_64_OK=1
+else
+    echo "⚠️  x86_64 架构编译失败（可能是当前 SDK 或工具链不支持交叉编译）。"
+fi
 
-# Verify the archive independently, since that is the shipped artifact.
-VERIFY="$(mktemp -d "${TMPDIR:-/tmp}/FocusCull-verify.XXXXXX")"
-/usr/bin/ditto -x -k "dist/FocusCull-1.5.0-macOS.zip" "$VERIFY"
-/usr/bin/codesign --verify --deep --strict --verbose=2 "$VERIFY/FocusCull.app"
-lipo -info "$VERIFY/FocusCull.app/Contents/MacOS/FocusCull"
+ARM64_BIN_DIR="$(swift build --disable-sandbox --scratch-path "${ARM64_SCRATCH}" -c release --arch arm64 --show-bin-path 2>/dev/null || echo "${ARM64_SCRATCH}/arm64-apple-macosx/release")"
+X86_64_BIN_DIR="$(swift build --disable-sandbox --scratch-path "${X86_64_SCRATCH}" -c release --arch x86_64 --show-bin-path 2>/dev/null || echo "${X86_64_SCRATCH}/x86_64-apple-macosx/release")"
 
-# Keep a convenience copy in the workspace. The zip above is the authoritative
-# clean artifact; cloud sync may attach xattrs to this copy after it is written.
-rm -rf "dist/release/FocusCull.app"
-mkdir -p dist/release
-/usr/bin/ditto --norsrc --noextattr "$APP_STAGE" "dist/release/FocusCull.app"
+if [[ "${ARM64_OK}" -eq 1 && "${X86_64_OK}" -eq 1 ]]; then
+    echo "==> 正在使用 lipo 合成 Universal (arm64 + x86_64) 可执行文件..."
+    lipo -create \
+        "${ARM64_BIN_DIR}/FocusCull" \
+        "${X86_64_BIN_DIR}/FocusCull" \
+        -output "${APP_MACOS_DIR}/FocusCull"
 
-echo "Built: $ROOT/dist/release/FocusCull.app"
-echo "Zip:   $ROOT/dist/FocusCull-1.5.0-macOS.zip"
+    lipo -create \
+        "${ARM64_BIN_DIR}/focuscull-tool" \
+        "${X86_64_BIN_DIR}/focuscull-tool" \
+        -output "${TOOL_OUTPUT}"
+elif [[ "${ARM64_OK}" -eq 1 ]]; then
+    echo "⚠️  仅 arm64 编译成功，本次将输出 arm64 单架构包。"
+    echo "    如需 Universal 包，请安装完整 Xcode 并确保 x86_64 macOS SDK 可用。"
+    cp "${ARM64_BIN_DIR}/FocusCull" "${APP_MACOS_DIR}/FocusCull"
+    cp "${ARM64_BIN_DIR}/focuscull-tool" "${TOOL_OUTPUT}"
+elif [[ "${X86_64_OK}" -eq 1 ]]; then
+    echo "⚠️  仅 x86_64 编译成功，本次将输出 x86_64 单架构包。"
+    echo "    如需 Universal 包，请安装完整 Xcode 并确保 arm64 macOS SDK 可用。"
+    cp "${X86_64_BIN_DIR}/FocusCull" "${APP_MACOS_DIR}/FocusCull"
+    cp "${X86_64_BIN_DIR}/focuscull-tool" "${TOOL_OUTPUT}"
+else
+    echo "❌ arm64 与 x86_64 均编译失败，请检查编译器错误输出。"
+    exit 1
+fi
+
+chmod +x "${APP_MACOS_DIR}/FocusCull" "${TOOL_OUTPUT}"
+
+# 4. 组装标准 macOS App Bundle
+cp "${PROJECT_ROOT}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+cp "${ICON_PATH}" "${APP_RESOURCES_DIR}/AppIcon.icns"
+printf "APPL????" > "${APP_BUNDLE}/Contents/PkgInfo"
+
+# 5. Ad-hoc 签名
+echo "==> 正在执行 ad-hoc 签名..."
+codesign --force --deep --sign - "${APP_BUNDLE}"
+codesign --force --sign - "${TOOL_OUTPUT}"
+
+# 6. 校验产物
+echo "==> 打包完成！"
+echo "    App Bundle: ${APP_BUNDLE}"
+echo "    CLI Tool:   ${TOOL_OUTPUT}"
+echo "==> 架构校验："
+lipo -info "${APP_MACOS_DIR}/FocusCull"
+lipo -info "${TOOL_OUTPUT}"

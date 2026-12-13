@@ -1,14 +1,6 @@
-.build*/
-.cache/
-dev/
-dist/release/
-dist/*.app/
+.build/
+dist/
+datasets/
+*.xcuserstate
+xcuserdata/
 .DS_Store
-*.dSYM
-
-# Separate local project, not part of FocusCull
-QuJing/
-
-# Separate local projects, not part of FocusCull
-SkinFusion*/
-SkinFusion-*.zip
